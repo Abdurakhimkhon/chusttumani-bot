@@ -510,9 +510,13 @@ public static class Program
 
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"https://huggingface.co/api/datasets/{hfRepo.Trim()}/commit/main");
                 req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", hfToken.Trim());
-                req.Content = new StringContent(ndjson, Encoding.UTF8, "application/x-ndjson");
+                var ndContent = new ByteArrayContent(Encoding.UTF8.GetBytes(ndjson));
+                ndContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/x-ndjson");
+                req.Content = ndContent;
                 using var resp = await _cloudSyncHttp.SendAsync(req);
-                if (!resp.IsSuccessStatusCode)
+                if (resp.IsSuccessStatusCode)
+                    Console.WriteLine($"[CLOUD STATE SYNCED OK] {hfRepo.Trim()}");
+                else
                     Console.Error.WriteLine($"[CLOUD STATE PUSH WARN] HTTP {(int)resp.StatusCode}");
             }
             catch (Exception ex)
