@@ -249,7 +249,7 @@ public static class Formatter
                 },
                 new[]
                 {
-                    new { text = "📢 Реклама бериш", url = $"https://t.me/{bot}?start=reklama" }
+                    new { text = "📢 Реклама / Эълон бериш", url = $"https://t.me/{bot}?start=reklama" }
                 }
             }
         };
@@ -537,11 +537,11 @@ public static class Formatter
         if (kind == "reklama")
         {
             return $"""
-                📢 <b>Реклама</b>
+                📢 <b>Реклама / Эълон</b>
 
                 {Esc(airy)}
 
-                <i>Реклама бўлими:</i> @{Esc(bot)}
+                <i>📢 Реклама ва эълон бериш:</i> @{Esc(bot)}
                 """;
         }
 

@@ -196,7 +196,7 @@ public static class Program
             }
         }
 
-        Console.WriteLine($"[BOT STARTED v10 Cloud] Channel: @{_cfg.ChannelUsername} ({_cfg.ChannelTitle}) | Bot: @{_cfg.BotUsername} | FFmpeg={_wm.HasFfmpeg} ({_wm.FfmpegPath}) | AutoBot={_cfg.AutoPostOfficial} | Owner: {_cfg.OwnerChatId}");
+        Console.WriteLine($"[BOT STARTED v11 Cloud] Channel: @{_cfg.ChannelUsername} ({_cfg.ChannelTitle}) | Bot: @{_cfg.BotUsername} | FFmpeg={_wm.HasFfmpeg} ({_wm.FfmpegPath}) | AutoBot={_cfg.AutoPostOfficial} | DailyBotCap={_cfg.MaxBotPostsPerDay} | Owner: {_cfg.OwnerChatId}");
 
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -268,7 +268,7 @@ public static class Program
                             var payload = JsonSerializer.Serialize(new
                             {
                                 ok = true,
-                                version = "v10-cloud",
+                                version = "v11-cloud",
                                 channel = "@" + _cfg.ChannelUsername,
                                 bot = "@" + _cfg.BotUsername,
                                 auto_post_bot_news = _cfg.AutoPostOfficial,
@@ -277,8 +277,11 @@ public static class Program
                                 uptime_sec = (long)(DateTimeOffset.UtcNow - startedAtUtc).TotalSeconds,
                                 total_published = _state.TotalPublished,
                                 today_published = _state.TodayPublishedCount,
+                                bot_today_published = _state.TodayBotPublishedCount,
+                                bot_daily_limit = _cfg.MaxBotPostsPerDay,
                                 referrals = _state.ConfirmedReferrals.Count,
-                                pending_user_appeals = _state.PendingDrafts.Values.Count(d => d.SenderUserId != 0),
+                                pending_ad_requests = _state.PendingDrafts.Values.Count(d => d.SenderUserId != 0 && d.Kind == "reklama"),
+                                pending_user_appeals = _state.PendingDrafts.Values.Count(d => d.SenderUserId != 0 && d.Kind != "reklama"),
                                 group_spam_deleted = _state.TotalGroupSpamDeleted
                             });
                             var bodyBytes = Encoding.UTF8.GetBytes(payload);
@@ -460,7 +463,37 @@ public static class Program
     }
 
     private static DateTimeOffset _lastCloudSyncUtc = DateTimeOffset.MinValue;
-    private static readonly HttpClient _cloudSyncHttp = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static readonly HttpClient _cloudSyncHttp = new() { Timeout = TimeSpan.FromSeconds(35) };
+
+    private static bool HasBotDailyBudget() => _state.TodayBotPublishedCount < Math.Max(1, _cfg.MaxBotPostsPerDay);
+
+    private static bool IsAlreadyCoveredTopic(IReadOnlyCollection<string> tokens)
+    {
+        if (tokens.Count == 0) return false;
+        var cutoff = DateTimeOffset.UtcNow.AddHours(-60);
+        foreach (var fp in _state.RecentTopicFingerprints)
+        {
+            if (fp.DateUtc < cutoff) continue;
+            if (SourceScraper.IsSameTopic(tokens, fp.Tokens))
+                return true;
+        }
+        return false;
+    }
+
+    private static void RecordTopicFingerprint(string text, List<string>? precomputedTokens = null)
+    {
+        var tokens = (precomputedTokens is not null && precomputedTokens.Count > 0)
+            ? precomputedTokens
+            : SourceScraper.ExtractTopicTokens(text);
+        if (tokens.Count == 0) return;
+        _state.RecentTopicFingerprints.Add(new TopicFingerprint
+        {
+            DateUtc = DateTimeOffset.UtcNow,
+            Tokens = tokens
+        });
+        if (_state.RecentTopicFingerprints.Count > 140)
+            _state.RecentTopicFingerprints = _state.RecentTopicFingerprints.TakeLast(120).ToList();
+    }
 
     private static async Task TryPullCloudStateAsync()
     {
@@ -719,6 +752,7 @@ public static class Program
                 {
                     _state.TodayDateUtc5 = todayStr;
                     _state.TodayPublishedCount = 0;
+                    _state.TodayBotPublishedCount = 0;
                     _state.TodayGroupSpamDeleted = 0;
                     await SaveStateAsync();
                 }
@@ -728,13 +762,14 @@ public static class Program
                     (uzNow.Hour > _cfg.DigestHourUtc5 || (uzNow.Hour == _cfg.DigestHourUtc5 && uzNow.Minute >= _cfg.DigestMinuteUtc5)) &&
                     uzNow.Hour < 12)
                 {
-                    if (_cfg.AutoPostOfficial)
+                    if (_cfg.AutoPostOfficial && HasBotDailyBudget())
                     {
                         await PublishDigestAsync(channelTg, scraper);
                         _state.TodayPublishedCount++;
+                        _state.TodayBotPublishedCount++;
                         await SaveStateAsync();
                     }
-                    else if (_cfg.OwnerChatId != 0)
+                    else if (!_cfg.AutoPostOfficial && _cfg.OwnerChatId != 0)
                     {
                         var weather = await scraper.FetchChustNamanganWeatherAsync(ct);
                         var rates = await scraper.FetchCbuRatesAsync(ct);
@@ -763,7 +798,7 @@ public static class Program
                         ? Path.Combine(ProjectDir, "assets", "gifs", "chust_crest_uz.mp4")
                         : null;
 
-                    if (_cfg.AutoPostOfficial)
+                    if (_cfg.AutoPostOfficial && HasBotDailyBudget())
                     {
                         long? wMsgId = (fridayGif is not null && File.Exists(fridayGif))
                             ? await channelTg.SendAnimationAsync(ChannelTarget, fridayGif, wHtml, ct: ct)
@@ -772,11 +807,12 @@ public static class Program
                         {
                             _state.TotalPublished++;
                             _state.TodayPublishedCount++;
+                            _state.TodayBotPublishedCount++;
                             Console.WriteLine($"[WISDOM/JUMA AUTO-PUBLISHED] msg_id={wMsgId.Value}");
                         }
                         await SaveStateAsync();
                     }
-                    else if (_cfg.OwnerChatId != 0)
+                    else if (!_cfg.AutoPostOfficial && _cfg.OwnerChatId != 0)
                     {
                         await SendDraftToOwnerAsync(userTg, new PendingDraft
                         {
@@ -795,17 +831,18 @@ public static class Program
                 if (uzNow.DayOfWeek == DayOfWeek.Sunday && uzNow.Hour >= 11 && uzNow.Hour < 14 && _state.LastGrowthPostDateUtc5 != todayStr)
                 {
                     _state.LastGrowthPostDateUtc5 = todayStr;
-                    if (_cfg.AutoPostOfficial)
+                    if (_cfg.AutoPostOfficial && HasBotDailyBudget())
                     {
                         var gId = await channelTg.SendMessageAsync(ChannelTarget, Formatter.FormatGrowthInvitePost(_cfg), Formatter.BuildGrowthInviteKeyboard(_cfg), ct: ct);
                         if (gId.HasValue)
                         {
                             _state.TotalPublished++;
                             _state.TodayPublishedCount++;
+                            _state.TodayBotPublishedCount++;
                             Console.WriteLine($"[WEEKLY GROWTH AUTO-PUBLISHED] msg_id={gId.Value}");
                         }
                     }
-                    else if (_cfg.OwnerChatId != 0)
+                    else if (!_cfg.AutoPostOfficial && _cfg.OwnerChatId != 0)
                     {
                         await SendDraftToOwnerAsync(userTg, new PendingDraft
                         {
@@ -823,16 +860,17 @@ public static class Program
                     (uzNow.Hour > _cfg.CommunityPollHourUtc5 || (uzNow.Hour == _cfg.CommunityPollHourUtc5 && uzNow.Minute >= _cfg.CommunityPollMinuteUtc5)) &&
                     uzNow.Hour < 22)
                 {
-                    if (_cfg.AutoPostOfficial)
+                    if (_cfg.AutoPostOfficial && HasBotDailyBudget())
                     {
                         var pid = await PublishNextCommunityPollAsync(channelTg, ct);
                         if (pid.HasValue)
                         {
                             _state.TodayPublishedCount++;
+                            _state.TodayBotPublishedCount++;
                             await SaveStateAsync();
                         }
                     }
-                    else if (_cfg.OwnerChatId != 0)
+                    else if (!_cfg.AutoPostOfficial && _cfg.OwnerChatId != 0)
                     {
                         _state.LastPollDateUtc5 = todayStr;
                         await SaveStateAsync();
@@ -850,12 +888,24 @@ public static class Program
                     }
                 }
 
-                // 5) Continuous fast parallel scrape across all 18 official & local sources
-                int scrapedCount = await RunScrapeCycleAsync(userTg, channelTg, scraper, forceAutoPost: false, maxToPublish: _cfg.MaxPostsPerCycle, ignoreQuietHours: false, requireMedia: false, ct: ct);
-                if (scrapedCount > 0 && _cfg.AutoPostOfficial)
+                // 5) Continuous fast parallel scrape — strictly enforces daily bot limit (10/day); human & ad posts remain unlimited!
+                int remainingBotBudget = Math.Max(0, _cfg.MaxBotPostsPerDay - _state.TodayBotPublishedCount);
+                if (_cfg.AutoPostOfficial && remainingBotBudget <= 0)
                 {
-                    _state.TodayPublishedCount += scrapedCount;
-                    await SaveStateAsync();
+                    Console.WriteLine($"[BOT DAILY LIMIT] Reached {_state.TodayBotPublishedCount}/{_cfg.MaxBotPostsPerDay} bot posts today — skipping auto-scrape until tomorrow (human posts & ads remain unlimited).");
+                }
+                else
+                {
+                    int cycleLimit = _cfg.AutoPostOfficial
+                        ? Math.Min(Math.Max(1, _cfg.MaxPostsPerCycle), remainingBotBudget)
+                        : Math.Max(1, _cfg.MaxPostsPerCycle);
+                    int scrapedCount = await RunScrapeCycleAsync(userTg, channelTg, scraper, forceAutoPost: false, maxToPublish: cycleLimit, ignoreQuietHours: false, requireMedia: false, ct: ct);
+                    if (scrapedCount > 0 && _cfg.AutoPostOfficial)
+                    {
+                        _state.TodayPublishedCount += scrapedCount;
+                        _state.TodayBotPublishedCount += scrapedCount;
+                        await SaveStateAsync();
+                    }
                 }
 
                 // 5b) External ingress keep-alive ping (for Hugging Face Spaces 48h sleep prevention)
@@ -869,10 +919,10 @@ public static class Program
                     int pendingUsers = _state.PendingDrafts.Values.Count(d => d.SenderUserId != 0);
                     await userTg.SendMessageAsync(_cfg.OwnerChatId,
                         $"📊 <b>Кунлик ҳисобот ({todayStr}) — «{Formatter.Esc(_cfg.ChannelTitle)}»</b>\n\n" +
-                        $"• 📢 Бугун каналга жойланди: <b>{_state.TodayPublishedCount} та</b> пост (жами: {_state.TotalPublished})\n" +
+                        $"• 🤖 Бот бугун жойлади: <b>{_state.TodayBotPublishedCount} / {_cfg.MaxBotPostsPerDay} та</b> (жами бугун: {_state.TodayPublishedCount}, умумий: {_state.TotalPublished})\n" +
+                        $"• 👤 Кўрилмаган обуначи хабарлари/эълонлари: <b>{pendingUsers} та</b>\n" +
                         $"• 👥 Реферал орқали келганлар: <b>{_state.ConfirmedReferrals.Count} та</b>\n" +
-                        $"• 🛡 Бугун муҳокамада ўчирилган спам: <b>{_state.TodayGroupSpamDeleted} та</b> (жами: {_state.TotalGroupSpamDeleted})\n" +
-                        $"• 👤 Кўрилмаган обуначи мурожаатлари: <b>{pendingUsers} та</b>\n\n" +
+                        $"• 🛡 Бугун муҳокамада ўчирилган спам: <b>{_state.TodayGroupSpamDeleted} та</b> (жами: {_state.TotalGroupSpamDeleted})\n\n" +
                         $"<i>Бот 24/7 автоном режимда ишламоқда. Панел: /admin</i>",
                         ct: ct);
                 }
@@ -905,19 +955,35 @@ public static class Program
         bool isQuietHours = !ignoreQuietHours && (uzNow.Hour >= _cfg.QuietStartHourUtc5 || uzNow.Hour < _cfg.QuietEndHourUtc5);
 
         var scraped = await scraper.FetchAllSourcesAsync(_sources, ct);
-        var fresh = scraped
+        var fresh = new List<ScrapedPost>();
+        int skippedSameTopic = 0;
+        var ranked = scraped
             .Where(p => !_state.SeenKeys.Contains(p.UniqueKey) && !_state.SeenHashes.Contains(p.ContentHash))
-            .Where(p => !requireMedia || p.HasVideo || p.HasPhotos)
+            .Where(p => !requireMedia || p.HasVideo || p.HasVoice || p.HasPhotos)
             .Where(p => !requireVideo || p.HasVideo)
-            .OrderByDescending(p => p.IsChustSpecific)
-            .ThenByDescending(p => p.HasVideo || p.HasPhotos)
-            .ThenByDescending(p => p.Priority)
+            .OrderByDescending(p => p.Priority)
+            .ThenByDescending(p => p.HasVideo || p.HasVoice)
+            .ThenByDescending(p => p.PhotoUrls.Count)
+            .ThenByDescending(p => p.IsChustSpecific)
             .ThenByDescending(p => p.PublishedAtUtc)
             .ToList();
 
+        foreach (var p in ranked)
+        {
+            if (IsAlreadyCoveredTopic(p.TopicTokens) || fresh.Any(existing => SourceScraper.IsSameTopic(existing.TopicTokens, p.TopicTokens)))
+            {
+                _state.SeenKeys.Add(p.UniqueKey);
+                _state.SeenHashes.Add(p.ContentHash);
+                skippedSameTopic++;
+                continue;
+            }
+            fresh.Add(p);
+        }
+
         if (fresh.Count == 0)
         {
-            Console.WriteLine($"[SCRAPE] {uzNow:HH:mm} No new unseen posts.");
+            if (skippedSameTopic > 0) await SaveStateAsync();
+            Console.WriteLine($"[SCRAPE] {uzNow:HH:mm} No new unique posts (deduped_same_topic={skippedSameTopic}).");
             return 0;
         }
 
@@ -969,6 +1035,7 @@ public static class Program
                 if (msgId.HasValue)
                 {
                     _state.TotalPublished++;
+                    RecordTopicFingerprint(post.CleanText, post.TopicTokens);
                     acted++;
                 }
             }
@@ -991,6 +1058,7 @@ public static class Program
                     IsGif = post.IsGif,
                     SenderInfo = $"{post.SourceLabelUz} ({post.OriginalUrl})"
                 }, ct);
+                RecordTopicFingerprint(post.CleanText, post.TopicTokens);
                 acted++;
             }
 
@@ -1097,7 +1165,7 @@ public static class Program
             }
             if (param == "murojaat") text = "/murojaat";
             else if (param == "topildi") text = "/topildi";
-            else if (param == "reklama") text = "/reklama";
+            else if (param is "reklama" or "ads" or "elon") text = "/reklama";
             else if (param == "obhavo") text = "/obhavo";
             else if (param == "invite") text = "/invite";
         }
@@ -1132,16 +1200,12 @@ public static class Program
                 ct: ct);
             return;
         }
-        if (text == "/reklama" || text == "📢 Реклама бериш")
+        if (text is "/reklama" or "/elon" or "📢 Реклама / Эълон бериш" or "📢 Реклама бериш")
         {
             _state.UserDialogs[chatId] = new UserDialogState { Mode = "reklama" };
             await userTg.SendMessageAsync(chatId,
-                $"📢 <b>«{Formatter.Esc(_cfg.ChannelTitle)}» каналида реклама бериш</b>\n\n" +
-                "Чуст тумани ва Наманган аҳолисига дўконингиз, ўқув марказингиз, клиника ёки хизматингизни тез танитинг!\n\n" +
-                "<blockquote>• 1/24 (1 соат топда, 24 соат лентада)\n" +
-                "• 2/48 (2 соат топда, 48 соат лентада)\n" +
-                "• Закреп ва ҳафталик пакетлар</blockquote>\n\n" +
-                "👇 Реклама матни (ёки расм/видео) ва боғланиш рақамингизни шу ерга юборинг!",
+                $"📢 <b>«{Formatter.Esc(_cfg.ChannelTitle)}» каналига реклама ёки эълон юбориш</b>\n\n" +
+                "Матн, расм ёки видео ва боғланиш рақамингизни шу ерга юборинг — хабарингиз тўғридан-тўғри фақат админга махфий боради ва тез жавоб берилади.",
                 ct: ct);
             return;
         }
@@ -1278,6 +1342,7 @@ public static class Program
         {
             long targetUid = adminDlg.ReplyTargetUserId;
             string targetLabel = adminDlg.ReplyTargetLabel;
+            bool isAdReply = adminDlg.ReplyIsAd;
             _state.UserDialogs.Remove(chatId);
             await SaveStateAsync();
 
@@ -1285,12 +1350,20 @@ public static class Program
             {
                 inline_keyboard = new[]
                 {
-                    new[] { new { text = "✍️ Админга жавоб ёзиш", callback_data = "user:reply_admin" } }
+                    new[]
+                    {
+                        isAdReply
+                            ? new { text = "✍️ Реклама бўлимига жавоб ёзиш", callback_data = "user:reply_ad" }
+                            : new { text = "✍️ Админга жавоб ёзиш", callback_data = "user:reply_admin" }
+                    }
                 }
             };
+            string replyHeader = isAdReply
+                ? $"📢 <b>«{Formatter.Esc(_cfg.ChannelTitle)}» реклама бўлимидан жавоб</b>"
+                : $"📩 <b>«{Formatter.Esc(_cfg.ChannelTitle)}» админидан жавоб</b>";
             string adminReplyText = string.IsNullOrWhiteSpace(content)
-                ? $"📩 <b>«{Formatter.Esc(_cfg.ChannelTitle)}» админидан жавоб</b>"
-                : $"📩 <b>«{Formatter.Esc(_cfg.ChannelTitle)}» админидан жавоб:</b>\n\n{Formatter.Esc(content)}";
+                ? replyHeader
+                : $"{replyHeader}:\n\n{Formatter.Esc(content)}";
 
             long? sentToUser = null;
             if (photoFileId is not null)
@@ -1345,8 +1418,12 @@ public static class Program
             return;
         }
 
-        // CITIZEN SUBMISSION (protected by ModerationGuard!)
+        // CITIZEN SUBMISSION (auto-detects ad/announcement requests & routes privately to Owner!)
         string mode = _state.UserDialogs.TryGetValue(chatId, out var dlg) ? dlg.Mode : "murojaat";
+        if (!isOwner && mode != "lost_found" && mode != "reklama" && ModerationGuard.LooksLikeAdOrAnnouncementRequest(content))
+        {
+            mode = "reklama";
+        }
         if (!isOwner)
         {
             var check = ModerationGuard.CheckSubmission(chatId, mode, content, _state);
@@ -1383,7 +1460,7 @@ public static class Program
             SourceChatId = chatId,
             SourceMessageId = msgId,
             SenderDisplayName = string.IsNullOrWhiteSpace(fromFirst) ? "Обуначимиз" : fromFirst.Trim(),
-            SenderInfo = $"{mode.ToUpperInvariant()} | {senderLabel}",
+            SenderInfo = $"{(mode == "reklama" ? "РЕКЛАМА / ЭЪЛОН" : mode.ToUpperInvariant())} | {senderLabel}",
             SenderUserId = isOwner ? 0 : chatId
         };
 
@@ -1391,7 +1468,7 @@ public static class Program
             await SendDraftToOwnerAsync(userTg, citizenDraft, ct);
 
         string ack = mode == "reklama"
-            ? "✅ <b>Реклама буюртмангиз қабул қилинди!</b>\nАдмин тез орада сиз билан боғланади."
+            ? "✅ <b>Реклама / эълон сўровингиз махфий тарзда админга юборилди!</b>\n🔒 Админ тез орада кўриб чиқиб, айнан шу бот орқали сизга жавоб беради."
             : "✅ <b>Раҳмат! Хабарингиз админга юборилди.</b>\nТекширилгандан сўнг каналга жойланади.";
         await userTg.SendMessageAsync(chatId, ack, ct: ct);
     }
@@ -1534,6 +1611,16 @@ public static class Program
                 ct: ct);
             return;
         }
+        if (data == "user:reply_ad")
+        {
+            _state.UserDialogs[fromId] = new UserDialogState { Mode = "reklama" };
+            await SaveStateAsync();
+            await userTg.AnswerCallbackQueryAsync(cbId, "📢 Жавобингизни ёзинг", ct);
+            await userTg.SendMessageAsync(msgChatId,
+                "📢 <b>Реклама бўлимига жавобингизни юборинг</b> (матн, расм, видео ёки чек юборишингиз мумкин — фақат админга махфий боради):",
+                ct: ct);
+            return;
+        }
 
         if (fromId != _cfg.OwnerChatId)
         {
@@ -1569,8 +1656,9 @@ public static class Program
             return;
         }
 
-        if (data.StartsWith("reply:"))
+        if (data.StartsWith("reply:") || data.StartsWith("replyad:"))
         {
+            bool isAdReply = data.StartsWith("replyad:");
             var rParts = data.Split(':', 3);
             if (rParts.Length >= 2 && long.TryParse(rParts[1], out var targetUid) && targetUid != 0)
             {
@@ -1582,21 +1670,23 @@ public static class Program
                 {
                     Mode = "admin_reply",
                     ReplyTargetUserId = targetUid,
-                    ReplyTargetLabel = label
+                    ReplyTargetLabel = label,
+                    ReplyIsAd = isAdReply
                 };
                 await SaveStateAsync();
                 await userTg.AnswerCallbackQueryAsync(cbId, "💬 Жавоб ёзиш режими ёқилди", ct);
                 await userTg.SendMessageAsync(msgChatId,
-                    $"💬 <b>Обуначига аноним жавоб ёзиш</b>\n" +
+                    $"💬 <b>Аноним жавоб ёзиш</b>\n" +
                     $"• Кимга: <b>{Formatter.Esc(label)}</b>\n\n" +
                     "Энди матн, расм, видео ёки овозли хабар юборинг — бот уни <b>аноним</b> (шахсий аккаунтингизни кўрсатмасдан) етказади.\n" +
                     "Бекор қилиш: /cancel",
+                    protectContent: true,
                     ct: ct);
             }
             return;
         }
 
-        if (data.StartsWith("pub:") || data.StartsWith("pubsign:") || data.StartsWith("pubfast:") || data.StartsWith("pubwm:") || data.StartsWith("pubprot:") || data.StartsWith("pubwmprot:"))
+        if (data.StartsWith("pub:") || data.StartsWith("pubad:") || data.StartsWith("pubsign:") || data.StartsWith("pubfast:") || data.StartsWith("pubwm:") || data.StartsWith("pubprot:") || data.StartsWith("pubwmprot:"))
         {
             var parts = data.Split(':', 2);
             var action = parts[0];
@@ -1636,10 +1726,19 @@ public static class Program
             {
                 _state.PendingDrafts.Remove(draftId);
                 _state.TotalPublished++;
+                _state.TodayPublishedCount++;
                 await SaveStateAsync();
                 await userTg.EditMessageReplyMarkupAsync(msgChatId, msgId, null, ct);
-                string badges = (applyWatermark ? "💧 Водяной знак " : "") + (protectContent ? "🔒 Ҳимояланган " : "") + (fastZeroDownload && !applyWatermark ? "⚡ Нусха (юкламасдан) " : "");
-                await userTg.SendMessageAsync(msgChatId, $"✅ Пост каналга чиқарилди ({badges.Trim()}):\nhttps://t.me/{_cfg.ChannelUsername}/{postedId.Value}", ct: ct);
+                var postUrl = $"https://t.me/{_cfg.ChannelUsername}/{postedId.Value}";
+                string badges = (draft.Kind == "reklama" ? "📢 Реклама " : "") + (applyWatermark ? "💧 Водяной знак " : "") + (protectContent ? "🔒 Ҳимояланган " : "") + (fastZeroDownload && !applyWatermark ? "⚡ Нусха (юкламасдан) " : "");
+                await userTg.SendMessageAsync(msgChatId, $"✅ Пост каналга чиқарилди ({badges.Trim()}):\n{postUrl}", ct: ct);
+
+                if (draft.Kind == "reklama" && draft.SenderUserId != 0 && draft.SenderUserId != _cfg.OwnerChatId)
+                {
+                    await userTg.SendMessageAsync(draft.SenderUserId,
+                        $"✅ <b>Сизнинг реклама / эълонингиз «{Formatter.Esc(_cfg.ChannelTitle)}» каналига жойланди!</b>\n\n🔗 Кўриш: {postUrl}\n\n<i>Ҳамкорлик учун раҳмат!</i>",
+                        ct: ct);
+                }
             }
             else
             {
@@ -1648,12 +1747,23 @@ public static class Program
             return;
         }
 
-        if (data.StartsWith("rej:"))
+        if (data.StartsWith("rej:") || data.StartsWith("rejad:"))
         {
-            var draftId = data[4..];
-            _state.PendingDrafts.Remove(draftId);
+            bool notifyAdClient = data.StartsWith("rejad:");
+            var draftId = data[(data.IndexOf(':') + 1)..];
+            if (_state.PendingDrafts.TryGetValue(draftId, out var rejDraft))
+            {
+                _state.PendingDrafts.Remove(draftId);
+                await SaveStateAsync();
+                if (notifyAdClient && rejDraft.SenderUserId != 0 && rejDraft.SenderUserId != _cfg.OwnerChatId)
+                {
+                    await userTg.SendMessageAsync(rejDraft.SenderUserId,
+                        $"ℹ️ <b>Сизнинг реклама / эълон сўровингиз ҳозирча қабул қилинмади.</b>\nБошқа таклифингиз бўлса, исталган вақтда шу бот орқали ёзишингиз мумкин.",
+                        ct: ct);
+                }
+            }
             await userTg.EditMessageReplyMarkupAsync(msgChatId, msgId, null, ct);
-            await userTg.AnswerCallbackQueryAsync(cbId, "❌ Рад этилди", ct);
+            await userTg.AnswerCallbackQueryAsync(cbId, notifyAdClient ? "❌ Рад этилди (хабар кетди)" : "❌ Рад этилди", ct);
         }
         else if (data.StartsWith("ban:"))
         {
@@ -2087,25 +2197,45 @@ public static class Program
     {
         _state.PendingDrafts[draft.Id] = draft;
         bool isFromSubscriber = draft.SenderUserId != 0 && draft.SenderUserId != _cfg.OwnerChatId;
+        bool isAd = isFromSubscriber && draft.Kind == "reklama";
 
         var rows = new List<object[]>();
-        if (isFromSubscriber)
+        if (isAd)
         {
             rows.Add(new object[]
             {
-                new { text = "✅ Каналга жойлаш", callback_data = $"pub:{draft.Id}" },
-                new { text = "✍️ Обуначи номи б-н", callback_data = $"pubsign:{draft.Id}" }
+                new { text = "✅ Каналга жойлаш", callback_data = $"pubad:{draft.Id}" },
+                new { text = "💬 Жавоб ёзиш", callback_data = $"replyad:{draft.SenderUserId}:{draft.Id}" }
             });
             rows.Add(new object[]
             {
                 new { text = "✏️ Таҳрирлаш", callback_data = $"edit:{draft.Id}" },
+                new { text = "💧 Водяной знак б-н", callback_data = $"pubwm:{draft.Id}" }
+            });
+            rows.Add(new object[]
+            {
+                new { text = "🔒 Ҳимоялаб", callback_data = $"pubprot:{draft.Id}" },
+                new { text = "❌ Рад этиш", callback_data = $"rejad:{draft.Id}" },
+                new { text = "🚫 Блок", callback_data = $"ban:{draft.Id}" }
+            });
+        }
+        else if (isFromSubscriber)
+        {
+            rows.Add(new object[]
+            {
+                new { text = "✅ Каналга жойлаш", callback_data = $"pub:{draft.Id}" },
                 new { text = "💬 Жавоб ёзиш", callback_data = $"reply:{draft.SenderUserId}:{draft.Id}" }
             });
             rows.Add(new object[]
             {
-                new { text = "🔒 Ҳимоялаб жойлаш", callback_data = $"pubwmprot:{draft.Id}" },
+                new { text = "✏️ Таҳрирлаш", callback_data = $"edit:{draft.Id}" },
+                new { text = "✍️ Обуначи номи б-н", callback_data = $"pubsign:{draft.Id}" }
+            });
+            rows.Add(new object[]
+            {
+                new { text = "🔒 Ҳимоялаб", callback_data = $"pubwmprot:{draft.Id}" },
                 new { text = "❌ Рад этиш", callback_data = $"rej:{draft.Id}" },
-                new { text = "🚫 Блоклаш", callback_data = $"ban:{draft.Id}" }
+                new { text = "🚫 Блок", callback_data = $"ban:{draft.Id}" }
             });
         }
         else
@@ -2123,39 +2253,46 @@ public static class Program
         }
         var buttons = new { inline_keyboard = rows };
 
-        string originBadge = isFromSubscriber
-            ? "👤 <b>ОБУНАЧИ ЮБОРДИ (Шахсий мурожаат)</b>"
-            : "🤖 <b>БОТ ТОПДИ (Авто-манба)</b>";
+        var uzTime = DateTimeOffset.UtcNow.ToOffset(TimeSpan.FromHours(5)).ToString("HH:mm");
+        string originBadge = isAd
+            ? "📢 <b>РЕКЛАМА / ЭЪЛОН (Обуначидан — махфий)</b>"
+            : isFromSubscriber
+                ? "👤 <b>ОБУНАЧИ ЮБОРДИ (Шахсий мурожаат)</b>"
+                : "🤖 <b>БОТ ТОПДИ (Авто-манба)</b>";
         string mediaTag = draft.VideoUrl != null || draft.VideoFileId != null ? " [🎥 ВИДЕО]"
             : draft.LocalGifPath != null || draft.AnimationFileId != null || draft.IsGif ? " [🎞 GIF]"
             : draft.VoiceFileId != null || draft.VoiceUrl != null ? " [🎙 ОВОЗЛИ]"
             : draft.AudioFileId != null ? " [🎵 АУДИО]"
             : "";
-        var preview = $"{originBadge}{mediaTag}\n• <i>{Formatter.Esc(draft.SenderInfo)}</i>\n──────────────\n{draft.FormattedHtml}";
+        string privacyNote = isFromSubscriber
+            ? $"\n🔒 <i>Махфий ({uzTime}): фақат сиз кўрасиз, профилингиз ёпиқ.</i>"
+            : "";
+        var preview = $"{originBadge}{mediaTag}{privacyNote}\n• <i>{Formatter.Esc(draft.SenderInfo)}</i>\n──────────────\n{draft.FormattedHtml}";
+        bool protectOwnerCard = isFromSubscriber;
 
         if (!string.IsNullOrEmpty(draft.LocalGifPath) && File.Exists(draft.LocalGifPath))
-            await userTg.SendAnimationAsync(_cfg.OwnerChatId, draft.LocalGifPath, preview, buttons, ct: ct);
+            await userTg.SendAnimationAsync(_cfg.OwnerChatId, draft.LocalGifPath, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else if (!string.IsNullOrEmpty(draft.PhotoFileId))
-            await userTg.SendPhotoAsync(_cfg.OwnerChatId, draft.PhotoFileId, preview, buttons, ct: ct);
+            await userTg.SendPhotoAsync(_cfg.OwnerChatId, draft.PhotoFileId, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else if (!string.IsNullOrEmpty(draft.VideoFileId))
-            await userTg.SendVideoAsync(_cfg.OwnerChatId, draft.VideoFileId, preview, buttons, ct: ct);
+            await userTg.SendVideoAsync(_cfg.OwnerChatId, draft.VideoFileId, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else if (!string.IsNullOrEmpty(draft.AnimationFileId))
-            await userTg.SendAnimationAsync(_cfg.OwnerChatId, draft.AnimationFileId, preview, buttons, ct: ct);
+            await userTg.SendAnimationAsync(_cfg.OwnerChatId, draft.AnimationFileId, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else if (!string.IsNullOrEmpty(draft.VoiceFileId))
-            await userTg.SendVoiceAsync(_cfg.OwnerChatId, draft.VoiceFileId, preview, buttons, ct: ct);
+            await userTg.SendVoiceAsync(_cfg.OwnerChatId, draft.VoiceFileId, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else if (!string.IsNullOrEmpty(draft.AudioFileId))
-            await userTg.SendAudioAsync(_cfg.OwnerChatId, draft.AudioFileId, preview, buttons, ct: ct);
+            await userTg.SendAudioAsync(_cfg.OwnerChatId, draft.AudioFileId, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else if (!string.IsNullOrEmpty(draft.VideoNoteFileId))
         {
-            await userTg.SendVideoNoteAsync(_cfg.OwnerChatId, draft.VideoNoteFileId, ct: ct);
-            await userTg.SendMessageAsync(_cfg.OwnerChatId, preview, buttons, ct: ct);
+            await userTg.SendVideoNoteAsync(_cfg.OwnerChatId, draft.VideoNoteFileId, protectContent: protectOwnerCard, ct: ct);
+            await userTg.SendMessageAsync(_cfg.OwnerChatId, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         }
         else if (!string.IsNullOrEmpty(draft.VoiceUrl))
-            await userTg.SendVoiceAsync(_cfg.OwnerChatId, draft.VoiceUrl, preview, buttons, ct: ct);
+            await userTg.SendVoiceAsync(_cfg.OwnerChatId, draft.VoiceUrl, preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else if (draft.PhotoUrls.Count > 0)
-            await userTg.SendPhotoAsync(_cfg.OwnerChatId, draft.PhotoUrls[0], preview, buttons, ct: ct);
+            await userTg.SendPhotoAsync(_cfg.OwnerChatId, draft.PhotoUrls[0], preview, buttons, protectContent: protectOwnerCard, ct: ct);
         else
-            await userTg.SendMessageAsync(_cfg.OwnerChatId, preview, buttons, ct: ct);
+            await userTg.SendMessageAsync(_cfg.OwnerChatId, preview, buttons, protectContent: protectOwnerCard, ct: ct);
     }
 
     private static async Task SendMainMenuAsync(TelegramClient userTg, long chatId, bool isOwner, CancellationToken ct)
@@ -2164,10 +2301,10 @@ public static class Program
         {
             new object[] { new { text = "📩 Мурожаат / Хабар юбориш" }, new { text = "🔍 Йўқолди / Топилди" } },
             new object[] { new { text = "👥 Дўстларни таклиф қилиш" }, new { text = "🌤 Об-ҳаво ва Валюта" } },
-            new object[] { new { text = "📢 Реклама бериш" } }
+            new object[] { new { text = "📢 Реклама / Эълон бериш" } }
         };
         if (isOwner)
-            rows[2] = new object[] { new { text = "📢 Реклама бериш" }, new { text = "⚙️ Админ панел" } };
+            rows[2] = new object[] { new { text = "📢 Реклама / Эълон бериш" }, new { text = "⚙️ Админ панел" } };
 
         var keyboard = new { keyboard = rows, resize_keyboard = true };
 
@@ -2184,8 +2321,8 @@ public static class Program
     private static async Task SendAdminPanelAsync(TelegramClient userTg, long chatId, CancellationToken ct = default)
     {
         var modeText = _cfg.AutoPostOfficial
-            ? "🤖 Бот янгиликлари: АВТО ✅ | 👤 Обуначилар: ФАҚАТ АДМИН ОРҚАЛИ 📝"
-            : "🤖 Бот янгиликлари: РУЧНОЙ 📝 | 👤 Обуначилар: ФАҚАТ АДМИН ОРҚАЛИ 📝";
+            ? $"🤖 Бот: АВТО ✅ (кунига макс. {_cfg.MaxBotPostsPerDay} та) | 👤 Одамлар: ЧЕКЛОВСИЗ"
+            : "🤖 Бот: РУЧНОЙ 📝 | 👤 Одамлар: ФАҚАТ АДМИН ОРҚАЛИ";
         var wmStatus = _wm.HasFfmpeg ? "✅ Фото + Видео + GIF + Аудио" : "✅ Фото (FFmpeg йўқ)";
         int pendingNews = _state.PendingDrafts.Values.Count(d => d.Kind == "news" && d.SenderUserId == 0);
         int pendingUsers = _state.PendingDrafts.Values.Count(d => d.SenderUserId != 0);
@@ -2225,9 +2362,10 @@ public static class Program
         };
 
         await userTg.SendMessageAsync(chatId,
-            $"⚙️ <b>АДМИН ПАНЕЛ — {Formatter.Esc(_cfg.ChannelTitle)}</b>\n\n" +
+            $"⚙️ <b>АДМИН ПАНЕЛ — {Formatter.Esc(_cfg.ChannelTitle)} (v11 Cloud)</b>\n\n" +
             $"📢 Канал: @{Formatter.Esc(_cfg.ChannelUsername)}\n" +
-            $"📡 Манбалар: <b>{_sources.Count(s => s.Enabled)} та</b> (чужой водяной знакларсиз!)\n" +
+            $"🤖 Бот кунлик лимити: <b>{_state.TodayBotPublishedCount} / {_cfg.MaxBotPostsPerDay} та</b> (одамлар & эълонлар чекловсиз!)\n" +
+            $"🎯 Фильтр: <b>Долзарб (≤36 соат) | Анти-сиёсат ✅ | Анти-дубль ✅ | Маҳаллий + Green Card / Open Budget / Сенсация ✅</b>\n" +
             $"💧 Водяной знак: <b>{wmStatus}</b>\n" +
             $"🔁 Режим:\n<i>{modeText}</i>\n\n" +
             $"📬 <b>Навбатда:</b>\n" +

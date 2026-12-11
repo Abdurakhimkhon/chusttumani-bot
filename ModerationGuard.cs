@@ -67,6 +67,25 @@ public static class ModerationGuard
     private static readonly Dictionary<long, List<DateTimeOffset>> _recentPrivateTimestamps = new();
     private static readonly Dictionary<long, List<(DateTimeOffset Time, string Norm)>> _recentGroupMsgs = new();
 
+    private static readonly string[] AdInquiryAutoDetectKeywords =
+    [
+        "реклама", "reklama", "эълон", "elon", "e'lon", "e‘lon",
+        "сотилади", "sotiladi", "ижара", "ijara", "иш бор", "ish bor", "вакансия", "vakansiya",
+        "хизмат", "xizmat", "чегирма", "chegirma", "акция", "aksiya",
+        "дўкон", "do'kon", "do‘kon", "доставка", "dostavka", "нархи", "narxi",
+        "буюртма", "buyurtma", "ўқув марказ", "o'quv markaz", "o‘quv markaz", "клиника", "klinika",
+        "прайс", "каналга қўй", "kanalga qo'y", "kanalga qoy", "неча пул", "necha pul", "қанча туради", "qancha turadi"
+    ];
+
+    public static bool LooksLikeAdOrAnnouncementRequest(string content)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return false;
+        var lower = content.ToLowerInvariant();
+        if (lower.Contains("йўқол") || lower.Contains("топил") || lower.Contains("yo'qol") || lower.Contains("topil"))
+            return false;
+        return AdInquiryAutoDetectKeywords.Any(k => lower.Contains(k));
+    }
+
     public static ModerationResult CheckSubmission(
         long userId,
         string mode,
